@@ -117,6 +117,18 @@ jobs:
           APP=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -type d | head -n 1)
           [[ -n "$APP" ]] || { echo "no .app built"; exit 1; }
           echo "app: $(basename "$APP") $(du -sh "$APP" | cut -f1)"
+          # Unity's export embeds UnityRuntime.framework with its own _CodeSignature (it seals Headers/ and Modules/), and the
+          # Embed Frameworks phase has RemoveHeadersOnCopy: the copied framework loses those files but keeps that signature, and
+          # CODE_SIGNING_ALLOWED=NO skips CodeSignOnCopy, so nothing re-signs it -> 0xe8008001 on install (Sideloadly signs the
+          # app, but iOS verifies the framework's own stale signature). Drop every stale _CodeSignature and ad-hoc sign
+          # frameworks/dylibs inside-out, then the app, so Sideloadly re-signs a consistent bundle.
+          find "$APP" -name _CodeSignature -type d -prune -print -exec rm -rf {} +
+          while IFS= read -r -d '' code; do
+            codesign --force --sign - --timestamp=none "$code"
+          done < <(find "$APP/Frameworks" "$APP/PlugIns" \( -name '*.framework' -o -name '*.dylib' -o -name '*.appex' \) -print0 2>/dev/null)
+          codesign --force --sign - --timestamp=none "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          find "$APP/Frameworks" -maxdepth 2 -name _CodeSignature
           rm -rf "$RUNNER_TEMP/ipa" && mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$APP" "$RUNNER_TEMP/ipa/Payload/$(basename "$APP")"
           (cd "$RUNNER_TEMP/ipa" && zip -qry -9 "$RUNNER_TEMP/$IPA_NAME" Payload)
