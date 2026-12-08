@@ -117,18 +117,36 @@ jobs:
           APP=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -type d | head -n 1)
           [[ -n "$APP" ]] || { echo "no .app built"; exit 1; }
           echo "app: $(basename "$APP") $(du -sh "$APP" | cut -f1)"
-          # Unity's export embeds UnityRuntime.framework with its own _CodeSignature (it seals Headers/ and Modules/), and the
-          # Embed Frameworks phase has RemoveHeadersOnCopy: the copied framework loses those files but keeps that signature, and
-          # CODE_SIGNING_ALLOWED=NO skips CodeSignOnCopy, so nothing re-signs it -> 0xe8008001 on install (Sideloadly signs the
-          # app, but iOS verifies the framework's own stale signature). Drop every stale _CodeSignature and ad-hoc sign
-          # frameworks/dylibs inside-out, then the app, so Sideloadly re-signs a consistent bundle.
-          find "$APP" -name _CodeSignature -type d -prune -print -exec rm -rf {} +
+          # Root cause of 0xe8008001 (Failed to verify code signature of .../Frameworks/UnityRuntime.framework):
+          # Unity ships UnityRuntime.framework as a static archive with a bundle _CodeSignature made by Unity (Developer ID,
+          # CodeResources seals Headers/ and Modules/). Xcode's Embed Frameworks phase has RemoveHeadersOnCopy, and with
+          # CODE_SIGNING_ALLOWED=NO it skips CodeSignOnCopy, so the app gets a 33 KB dylib plus that stale _CodeSignature.
+          # Clean every leftover signature, then ad-hoc sign inside-out (nested code first, the app last), so Sideloadly
+          # re-signs a consistent bundle (Apple: "Using the latest code signature format").
+          echo "::group::signatures before cleanup"
+          find "$APP" -name _CodeSignature -type d -print
           while IFS= read -r -d '' code; do
-            codesign --force --sign - --timestamp=none "$code"
-          done < <(find "$APP/Frameworks" "$APP/PlugIns" \( -name '*.framework' -o -name '*.dylib' -o -name '*.appex' \) -print0 2>/dev/null)
-          codesign --force --sign - --timestamp=none "$APP"
+            echo "--- $code"; codesign -dvvv "$code" 2>&1 | grep -E 'Identifier=|Signature=|Format=|CodeDirectory|flags=' || echo "    (not signed)"
+          done < <(find "$APP" \( -path '*/Frameworks/*.framework' -o -path '*/Frameworks/*.dylib' -o -path '*/PlugIns/*.appex' \) -prune -print0)
+          echo "::endgroup::"
+          # 1. leftover bundle signatures and provisioned profiles of nested code
+          find "$APP" -name _CodeSignature -type d -prune -print -exec rm -rf {} +
+          # 2. embedded signatures in nested Mach-O binaries (linker-signed / ad-hoc leftovers)
+          while IFS= read -r -d '' code; do
+            codesign --remove-signature "$code" 2>/dev/null || true
+          done < <(find "$APP" \( -path '*/Frameworks/*.framework' -o -path '*/Frameworks/*.dylib' -o -path '*/PlugIns/*.appex' \) -prune -print0)
+          codesign --remove-signature "$APP" 2>/dev/null || true
+          # 3. ad-hoc sign inside-out, latest signature format
+          while IFS= read -r -d '' code; do
+            codesign --force --sign - --timestamp=none --generate-entitlement-der "$code"
+          done < <(find "$APP" \( -path '*/Frameworks/*.framework' -o -path '*/Frameworks/*.dylib' -o -path '*/PlugIns/*.appex' \) -prune -print0)
+          codesign --force --sign - --timestamp=none --generate-entitlement-der "$APP"
+          # 4. verify
           codesign --verify --deep --strict --verbose=2 "$APP"
-          find "$APP/Frameworks" -maxdepth 2 -name _CodeSignature
+          while IFS= read -r -d '' code; do
+            echo "--- $code"; codesign -dvvv "$code" 2>&1 | grep -E 'Identifier=|Signature=|Format=|CodeDirectory|flags=' || true
+          done < <(find "$APP" \( -path '*/Frameworks/*.framework' -o -path '*/Frameworks/*.dylib' -o -path '*/PlugIns/*.appex' \) -prune -print0)
+          test -z "$(find "$APP/Frameworks" -name _CodeSignature -print -quit)"
           rm -rf "$RUNNER_TEMP/ipa" && mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$APP" "$RUNNER_TEMP/ipa/Payload/$(basename "$APP")"
           (cd "$RUNNER_TEMP/ipa" && zip -qry -9 "$RUNNER_TEMP/$IPA_NAME" Payload)
