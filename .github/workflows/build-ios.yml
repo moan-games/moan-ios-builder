@@ -68,7 +68,7 @@ jobs:
           [[ -n "$GITLAB_IOS_TOKEN" ]] || { echo "secret GITLAB_IOS_TOKEN is not set"; exit 1; }
           HDR="$RUNNER_TEMP/gl.hdr"; umask 077
           printf 'DEPLOY-TOKEN: %s\n' "$GITLAB_IOS_TOKEN" > "$HDR"
-          code=$(curl -sS -L -o "$RUNNER_TEMP/xcode.zip" -w '%{http_code}' -H @"$HDR" \
+          code=$(curl -sS -L --http1.1 --retry 5 --retry-delay 5 --retry-all-errors -o "$RUNNER_TEMP/xcode.zip" -w '%{http_code}' -H @"$HDR" \
             "$GITLAB_API/projects/$GITLAB_PROJECT_ID/packages/generic/ios-xcode/$PACKAGE_VERSION/$ZIP_NAME")
           rm -f "$HDR"
           echo "download HTTP $code"
@@ -129,7 +129,7 @@ jobs:
           set -euo pipefail
           HDR="$RUNNER_TEMP/gl.hdr"; umask 077
           printf 'DEPLOY-TOKEN: %s\n' "$GITLAB_IOS_TOKEN" > "$HDR"
-          code=$(curl -sS -o /dev/null -w '%{http_code}' -H @"$HDR" --upload-file "$RUNNER_TEMP/$IPA_NAME" \
+          code=$(curl -sS --http1.1 --retry 5 --retry-delay 5 --retry-all-errors -o /dev/null -w '%{http_code}' -H @"$HDR" --upload-file "$RUNNER_TEMP/$IPA_NAME" \
             "$GITLAB_API/projects/$GITLAB_PROJECT_ID/packages/generic/ios-ipa/$PACKAGE_VERSION/$IPA_NAME")
           rm -f "$HDR"
           echo "upload HTTP $code"
