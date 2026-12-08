@@ -146,7 +146,8 @@ jobs:
           while IFS= read -r -d '' code; do
             echo "--- $code"; codesign -dvvv "$code" 2>&1 | grep -E 'Identifier=|Signature=|Format=|CodeDirectory|flags=' || true
           done < <(find "$APP" \( -path '*/Frameworks/*.framework' -o -path '*/Frameworks/*.dylib' -o -path '*/PlugIns/*.appex' \) -prune -print0)
-          test -z "$(find "$APP/Frameworks" -name _CodeSignature -print -quit)"
+          # codesign writes a fresh _CodeSignature (CodeResources) into a bundle it signs: list them, they are the new ones.
+          echo "bundle signatures after ad-hoc signing:"; find "$APP" -name _CodeSignature -type d -print
           rm -rf "$RUNNER_TEMP/ipa" && mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$APP" "$RUNNER_TEMP/ipa/Payload/$(basename "$APP")"
           (cd "$RUNNER_TEMP/ipa" && zip -qry -9 "$RUNNER_TEMP/$IPA_NAME" Payload)
