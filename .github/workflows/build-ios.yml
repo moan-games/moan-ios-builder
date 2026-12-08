@@ -1,0 +1,138 @@
+# Copy of .github/workflows/build-ios.yml in the public GitHub repo that compiles the iOS build (see README.md next to it).
+# Started only by the GitLab job devourban-client-ios-ipa (workflow_dispatch). The repo is public: its logs are public, so
+# nothing of the game is uploaded as a GitHub artifact, xcodebuild output stays in a file (only its errors are printed),
+# and the only secret, GITLAB_IOS_TOKEN (a GitLab deploy token: read_package_registry + write_package_registry on the
+# private project), is sent in a header and never echoed. Inputs are names only and are checked before use.
+name: build-ios
+run-name: "iOS ${{ inputs.package_version }} (${{ inputs.request_id }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_version:
+        description: "Generic package version in the GitLab project (pipeline.job)"
+        required: true
+        type: string
+      zip_name:
+        description: "Xcode project ZIP in package ios-xcode"
+        required: true
+        type: string
+      zip_sha256:
+        description: "SHA-256 of that ZIP"
+        required: true
+        type: string
+      ipa_name:
+        description: "IPA file name to upload to package ios-ipa"
+        required: true
+        type: string
+      request_id:
+        description: "GitLab request id (shown in the run name)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: build-ios
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    # Never in a fork (no secret there anyway).
+    if: ${{ !github.event.repository.fork }}
+    runs-on: macos-15
+    timeout-minutes: 100
+    env:
+      GITLAB_API: https://gitlab.com/api/v4
+      GITLAB_PROJECT_ID: "86654210"
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+      ZIP_NAME: ${{ inputs.zip_name }}
+      ZIP_SHA256: ${{ inputs.zip_sha256 }}
+      IPA_NAME: ${{ inputs.ipa_name }}
+    steps:
+      - name: Check inputs
+        run: |
+          set -euo pipefail
+          [[ "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "bad package_version"; exit 1; }
+          [[ "$ZIP_NAME" =~ ^[A-Za-z0-9._-]+\.zip$ ]] || { echo "bad zip_name"; exit 1; }
+          [[ "$IPA_NAME" =~ ^[A-Za-z0-9._-]+\.ipa$ ]] || { echo "bad ipa_name"; exit 1; }
+          [[ "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "bad zip_sha256"; exit 1; }
+
+      - name: Download Xcode project
+        env:
+          GITLAB_IOS_TOKEN: ${{ secrets.GITLAB_IOS_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "$GITLAB_IOS_TOKEN" ]] || { echo "secret GITLAB_IOS_TOKEN is not set"; exit 1; }
+          HDR="$RUNNER_TEMP/gl.hdr"; umask 077
+          printf 'DEPLOY-TOKEN: %s\n' "$GITLAB_IOS_TOKEN" > "$HDR"
+          code=$(curl -sS -L -o "$RUNNER_TEMP/xcode.zip" -w '%{http_code}' -H @"$HDR" \
+            "$GITLAB_API/projects/$GITLAB_PROJECT_ID/packages/generic/ios-xcode/$PACKAGE_VERSION/$ZIP_NAME")
+          rm -f "$HDR"
+          echo "download HTTP $code"
+          [[ "$code" == 200 ]]
+          echo "$ZIP_SHA256  $RUNNER_TEMP/xcode.zip" | shasum -a 256 -c --status || { echo "sha256 mismatch"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/xcode"
+          unzip -q "$RUNNER_TEMP/xcode.zip" -d "$RUNNER_TEMP/xcode"
+          rm -f "$RUNNER_TEMP/xcode.zip"
+          test -d "$RUNNER_TEMP/xcode/Unity-iPhone.xcodeproj"
+
+      - name: xcodebuild (no signing)
+        working-directory: ${{ runner.temp }}/xcode
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          # Unity's export loses the executable bits of its helper scripts in a zip made on Linux.
+          find . -name '*.sh' -exec chmod +x {} +
+          [[ -f process_symbols.sh ]] && chmod +x process_symbols.sh || true
+          LOG="$RUNNER_TEMP/xcodebuild.log"
+          # Native plugins that come as CocoaPods: Unity writes a Podfile, then the workspace is what builds.
+          TARGET=(-project Unity-iPhone.xcodeproj)
+          if [[ -f Podfile ]]; then
+            pod install > "$RUNNER_TEMP/pod.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/pod.log"; exit 1; }
+            TARGET=(-workspace Unity-iPhone.xcworkspace)
+          fi
+          set +e
+          xcodebuild build \
+            "${TARGET[@]}" -scheme Unity-iPhone -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" ENABLE_BITCODE=NO \
+            > "$LOG" 2>&1
+          rc=$?
+          set -e
+          echo "xcodebuild exit $rc"
+          if [[ $rc -ne 0 ]]; then
+            grep -E '(error|fatal)[: ]|\*\* BUILD FAILED' "$LOG" | head -n 80 || true
+            tail -n 20 "$LOG"
+            exit $rc
+          fi
+          tail -n 3 "$LOG"
+
+      - name: Pack unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -type d | head -n 1)
+          [[ -n "$APP" ]] || { echo "no .app built"; exit 1; }
+          echo "app: $(basename "$APP") $(du -sh "$APP" | cut -f1)"
+          rm -rf "$RUNNER_TEMP/ipa" && mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto "$APP" "$RUNNER_TEMP/ipa/Payload/$(basename "$APP")"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry -9 "$RUNNER_TEMP/$IPA_NAME" Payload)
+          ls -l "$RUNNER_TEMP/$IPA_NAME"
+
+      - name: Upload IPA to the private GitLab package
+        env:
+          GITLAB_IOS_TOKEN: ${{ secrets.GITLAB_IOS_TOKEN }}
+        run: |
+          set -euo pipefail
+          HDR="$RUNNER_TEMP/gl.hdr"; umask 077
+          printf 'DEPLOY-TOKEN: %s\n' "$GITLAB_IOS_TOKEN" > "$HDR"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -H @"$HDR" --upload-file "$RUNNER_TEMP/$IPA_NAME" \
+            "$GITLAB_API/projects/$GITLAB_PROJECT_ID/packages/generic/ios-ipa/$PACKAGE_VERSION/$IPA_NAME")
+          rm -f "$HDR"
+          echo "upload HTTP $code"
+          [[ "$code" == 2* ]]
+
+      - name: Clean up
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/xcode" "$RUNNER_TEMP/dd" "$RUNNER_TEMP/ipa" "$RUNNER_TEMP"/*.ipa "$RUNNER_TEMP/xcode.zip" "$RUNNER_TEMP/gl.hdr"
