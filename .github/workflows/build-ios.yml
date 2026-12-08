@@ -40,7 +40,9 @@ jobs:
   ipa:
     # Never in a fork (no secret there anyway).
     if: ${{ !github.event.repository.fork }}
-    runs-on: macos-15
+    # Intel macOS 15: the arm64 macos-15 hosted runners were not being acquired in Nov-Dec 2026 (jobs canceled after ~15 min queued).
+    # The iOS app is arm64 on either host (Xcode cross-compiles; the export has IL2CPP deploy_x86_64 and deploy_arm64).
+    runs-on: macos-15-intel
     timeout-minutes: 100
     env:
       GITLAB_API: https://gitlab.com/api/v4
